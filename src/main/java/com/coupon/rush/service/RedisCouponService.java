@@ -1,5 +1,7 @@
 package com.coupon.rush.service;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -7,6 +9,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @Service
 @RequiredArgsConstructor
@@ -15,11 +18,25 @@ public class RedisCouponService {
     private final RedisTemplate<String, String> redisTemplate;
     private final DefaultRedisScript<Long> issueCouponScript;
 
+    private final Cache<Long, Boolean> soldOutCache = Caffeine.newBuilder()
+            .expireAfterWrite(10, TimeUnit.SECONDS)
+            .maximumSize(1000)
+            .build();
+
     public void initStock(Long eventId, int stock) {
         redisTemplate.opsForValue().set("coupon:stock:" + eventId, String.valueOf(stock));
+        soldOutCache.invalidate(eventId);
+    }
+
+    public void clearSoldOutCache(Long eventId) {
+        soldOutCache.invalidate(eventId);
     }
 
     public long issue(Long eventId, Long userId) {
+        if (Boolean.TRUE.equals(soldOutCache.getIfPresent(eventId))) {
+            return -1;
+        }
+
         String hour = String.valueOf(LocalDateTime.now().getHour());
 
         List<String> keys = List.of(
@@ -32,6 +49,12 @@ public class RedisCouponService {
         );
 
         Long result = redisTemplate.execute(issueCouponScript, keys, String.valueOf(userId), hour);
-        return result != null ? result : -99;
+        long code = result != null ? result : -99;
+
+        if (code == -1) {
+            soldOutCache.put(eventId, true);
+        }
+
+        return code;
     }
 }

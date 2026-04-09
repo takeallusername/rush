@@ -194,6 +194,117 @@ class RedisCouponServiceTest {
         System.out.println("소요 시간: " + elapsed + "ms");
     }
 
+    @Test
+    @DisplayName("품절 후에도 모든 요청이 Redis까지 간다")
+    void sold_out_still_hits_redis() throws InterruptedException {
+        // 재고 1000개 소진
+        Long eventId = 4444L;
+        redisCouponService.initStock(eventId, 1000);
+
+        ExecutorService executor1 = Executors.newFixedThreadPool(500);
+        CountDownLatch latch1 = new CountDownLatch(1000);
+        for (int i = 0; i < 1000; i++) {
+            long userId = i;
+            executor1.submit(() -> {
+                try { redisCouponService.issue(eventId, userId); }
+                finally { latch1.countDown(); }
+            });
+        }
+        latch1.await();
+        executor1.shutdown();
+
+        String remain = redisTemplate.opsForValue().get("coupon:stock:" + eventId);
+        System.out.println("재고 소진 완료. 남은 재고: " + remain);
+
+        // 캐시 비우고 품절 후 10,000건 추가 요청 → 전부 Redis까지 갔다 옴
+        redisCouponService.clearSoldOutCache(eventId);
+
+        int requestCount = 10000;
+        ExecutorService executor2 = Executors.newFixedThreadPool(500);
+        CountDownLatch latch2 = new CountDownLatch(requestCount);
+        AtomicInteger rejectedCount = new AtomicInteger();
+
+        long startTime = System.currentTimeMillis();
+
+        for (int i = 0; i < requestCount; i++) {
+            long userId = 10000 + i;
+            executor2.submit(() -> {
+                try {
+                    redisCouponService.clearSoldOutCache(eventId);
+                    long result = redisCouponService.issue(eventId, userId);
+                    if (result == -1) rejectedCount.incrementAndGet();
+                } finally {
+                    latch2.countDown();
+                }
+            });
+        }
+        latch2.await();
+        executor2.shutdown();
+
+        long elapsed = System.currentTimeMillis() - startTime;
+
+        System.out.println("=== 품절 후 요청 (Redis 직접 호출) ===");
+        System.out.println("요청: " + requestCount + "건");
+        System.out.println("거절: " + rejectedCount.get() + "건");
+        System.out.println("소요 시간: " + elapsed + "ms");
+        System.out.println("→ 전부 실패할 요청인데 Redis까지 갔다 옴");
+    }
+
+    @Test
+    @DisplayName("Local Cache 적용 → 품절 후 Redis 안 가고 즉시 차단")
+    void sold_out_with_local_cache() throws InterruptedException {
+        // 재고 1000개 소진
+        Long eventId = 3333L;
+        redisCouponService.initStock(eventId, 1000);
+
+        ExecutorService executor1 = Executors.newFixedThreadPool(500);
+        CountDownLatch latch1 = new CountDownLatch(1000);
+        for (int i = 0; i < 1000; i++) {
+            long userId = i;
+            executor1.submit(() -> {
+                try { redisCouponService.issue(eventId, userId); }
+                finally { latch1.countDown(); }
+            });
+        }
+        latch1.await();
+        executor1.shutdown();
+
+        // 품절 캐시 세팅을 위해 한 번 더 호출
+        redisCouponService.issue(eventId, 99999L);
+
+        System.out.println("재고 소진 + Local Cache 품절 세팅 완료");
+
+        // 품절 후 10,000건 추가 요청 → Local Cache에서 즉시 차단
+        int requestCount = 10000;
+        ExecutorService executor2 = Executors.newFixedThreadPool(500);
+        CountDownLatch latch2 = new CountDownLatch(requestCount);
+        AtomicInteger rejectedCount = new AtomicInteger();
+
+        long startTime = System.currentTimeMillis();
+
+        for (int i = 0; i < requestCount; i++) {
+            long userId = 10000 + i;
+            executor2.submit(() -> {
+                try {
+                    long result = redisCouponService.issue(eventId, userId);
+                    if (result == -1) rejectedCount.incrementAndGet();
+                } finally {
+                    latch2.countDown();
+                }
+            });
+        }
+        latch2.await();
+        executor2.shutdown();
+
+        long elapsed = System.currentTimeMillis() - startTime;
+
+        System.out.println("=== 품절 후 요청 (Local Cache 적용) ===");
+        System.out.println("요청: " + requestCount + "건");
+        System.out.println("거절: " + rejectedCount.get() + "건");
+        System.out.println("소요 시간: " + elapsed + "ms");
+        System.out.println("→ Redis 안 가고 JVM 메모리에서 즉시 차단");
+    }
+
     private long measureRedisTps(Long eventId, int stock, int threadCount) throws InterruptedException {
         ExecutorService executor = Executors.newFixedThreadPool(threadCount);
         CountDownLatch latch = new CountDownLatch(threadCount);
