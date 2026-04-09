@@ -60,7 +60,7 @@ class CouponServiceTest {
         executor.shutdown();
 
         // then
-        long issuedCount = couponIssueRepository.count();
+        long issuedCount = couponIssueRepository.countByCouponEventId(event.getId());
         CouponEvent result = couponEventRepository.findById(event.getId()).orElseThrow();
 
         System.out.println("=== 동시성 테스트 결과 (락 없음) ===");
@@ -73,5 +73,54 @@ class CouponServiceTest {
 
         // 락이 없으므로 초과 발급이 발생해야 한다
         assertThat(issuedCount).isGreaterThan(stock);
+    }
+
+    @Test
+    @DisplayName("비관적 락을 적용하면 재고만큼만 정확히 발급된다")
+    void concurrency_with_pessimistic_lock() throws InterruptedException {
+        // given
+        int stock = 100;
+        CouponEvent event = couponEventRepository.save(
+                CouponEvent.builder().name("비관적 락 테스트").totalStock(stock).build()
+        );
+
+        int threadCount = 200;
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch latch = new CountDownLatch(threadCount);
+        AtomicInteger successCount = new AtomicInteger();
+        AtomicInteger failCount = new AtomicInteger();
+
+        // when
+        for (int i = 0; i < threadCount; i++) {
+            long userId = i;
+            executor.submit(() -> {
+                try {
+                    couponService.issueWithLock(event.getId(), userId);
+                    successCount.incrementAndGet();
+                } catch (Exception e) {
+                    failCount.incrementAndGet();
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+        latch.await();
+        executor.shutdown();
+
+        // then
+        long issuedCount = couponIssueRepository.countByCouponEventId(event.getId());
+        CouponEvent result = couponEventRepository.findById(event.getId()).orElseThrow();
+
+        System.out.println("=== 동시성 테스트 결과 (비관적 락) ===");
+        System.out.println("재고: " + stock);
+        System.out.println("요청: " + threadCount);
+        System.out.println("성공: " + successCount.get());
+        System.out.println("실패: " + failCount.get());
+        System.out.println("실제 발급 수 (DB): " + issuedCount);
+        System.out.println("남은 재고 (DB): " + result.getRemainStock());
+
+        // 비관적 락이 있으므로 정확히 재고만큼만 발급
+        assertThat(issuedCount).isEqualTo(stock);
+        assertThat(result.getRemainStock()).isEqualTo(0);
     }
 }
