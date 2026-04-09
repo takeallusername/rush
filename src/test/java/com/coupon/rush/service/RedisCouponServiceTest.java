@@ -1,7 +1,9 @@
 package com.coupon.rush.service;
 
 import com.coupon.rush.entity.CouponEvent;
+import com.coupon.rush.entity.CouponIssue;
 import com.coupon.rush.repository.CouponEventRepository;
+import com.coupon.rush.repository.CouponIssueJdbcRepository;
 import com.coupon.rush.repository.CouponIssueRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -34,6 +36,9 @@ class RedisCouponServiceTest {
 
     @Autowired
     private RedisTemplate<String, String> redisTemplate;
+
+    @Autowired
+    private CouponIssueJdbcRepository couponIssueJdbcRepository;
 
     @BeforeEach
     void cleanRedis() {
@@ -98,6 +103,95 @@ class RedisCouponServiceTest {
 
         long elapsed = System.currentTimeMillis() - startTime;
         return successCount.get() * 1000L / elapsed;
+    }
+
+    @Test
+    @DisplayName("단일 Consumer 큐 소진 속도 측정")
+    void single_consumer_drain_speed() throws InterruptedException {
+        int stock = 10000;
+        Long eventId = 7777L;
+        redisCouponService.initStock(eventId, stock);
+
+        ExecutorService executor = Executors.newFixedThreadPool(500);
+        CountDownLatch latch = new CountDownLatch(stock);
+        for (int i = 0; i < stock; i++) {
+            long userId = i;
+            executor.submit(() -> {
+                try {
+                    redisCouponService.issue(eventId, userId);
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+        latch.await();
+        executor.shutdown();
+
+        Long queueSize = redisTemplate.opsForList().size("coupon:queue:" + eventId);
+        System.out.println("큐 적재 완료: " + queueSize + "건");
+
+        // Consumer: JPA saveAll로 큐 소진
+        long startTime = System.currentTimeMillis();
+
+        java.util.ArrayList<CouponIssue> batch = new java.util.ArrayList<>();
+        while (true) {
+            String userId = redisTemplate.opsForList().leftPop("coupon:queue:" + eventId);
+            if (userId == null) break;
+            batch.add(CouponIssue.builder()
+                    .couponEventId(eventId).userId(Long.parseLong(userId)).build());
+            if (batch.size() >= 100) {
+                couponIssueRepository.saveAll(batch);
+                batch.clear();
+            }
+        }
+        if (!batch.isEmpty()) couponIssueRepository.saveAll(batch);
+
+        long elapsed = System.currentTimeMillis() - startTime;
+
+        long dbCount = couponIssueRepository.countByCouponEventId(eventId);
+
+        System.out.println("=== 단일 Consumer 큐 소진 (JPA saveAll) ===");
+        System.out.println("DB 저장: " + dbCount + "건");
+        System.out.println("소요 시간: " + elapsed + "ms");
+    }
+
+    @Test
+    @DisplayName("JDBC batch INSERT로 Consumer 큐 소진 속도 개선")
+    void consumer_drain_with_jdbc_batch() throws InterruptedException {
+        int stock = 10000;
+        Long eventId = 8888L;
+        redisCouponService.initStock(eventId, stock);
+
+        ExecutorService executor = Executors.newFixedThreadPool(500);
+        CountDownLatch latch = new CountDownLatch(stock);
+        for (int i = 0; i < stock; i++) {
+            long userId = i;
+            executor.submit(() -> {
+                try {
+                    redisCouponService.issue(eventId, userId);
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+        latch.await();
+        executor.shutdown();
+
+        Long queueSize = redisTemplate.opsForList().size("coupon:queue:" + eventId);
+        System.out.println("큐 적재 완료: " + queueSize + "건");
+
+        // Consumer: JDBC batch INSERT로 큐 소진
+        CouponQueueConsumer consumer = new CouponQueueConsumer(redisTemplate, couponIssueJdbcRepository);
+
+        long startTime = System.currentTimeMillis();
+        consumer.consumeQueue(eventId);
+        long elapsed = System.currentTimeMillis() - startTime;
+
+        long dbCount = couponIssueRepository.countByCouponEventId(eventId);
+
+        System.out.println("=== 단일 Consumer 큐 소진 (JDBC batch INSERT) ===");
+        System.out.println("DB 저장: " + dbCount + "건");
+        System.out.println("소요 시간: " + elapsed + "ms");
     }
 
     private long measureRedisTps(Long eventId, int stock, int threadCount) throws InterruptedException {
